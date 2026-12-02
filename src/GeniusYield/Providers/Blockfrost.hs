@@ -183,11 +183,8 @@ or Blockfrost RYO).
 -}
 newCustomBlockfrostEnv :: Text -> Maybe Text -> IO BlockfrostEnv
 newCustomBlockfrostEnv rawUrl mPid = do
-  let baseUrlStr = normalizeBlockfrostBaseUrl rawUrl
-  parsedUrl <- Servant.parseBaseUrl baseUrlStr
-  mgr <- newManager parsedUrl
-  let cenv = withRetryMiddleware (Servant.mkClientEnv mgr parsedUrl)
-      proj =
+  cenv <- withRetryMiddleware <$> newServantClientEnv (normalizeBlockfrostBaseUrl rawUrl)
+  let proj =
         Blockfrost.Project
           { projectEnv = Blockfrost.Mainnet
           , projectId = fromMaybe "" mPid

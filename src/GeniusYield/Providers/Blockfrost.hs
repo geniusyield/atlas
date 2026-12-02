@@ -314,21 +314,23 @@ blockfrostGetSlotOfCurrentBlockEnv env = do
 
 blockfrostQueryUtxo :: Blockfrost.Project -> GYQueryUTxO
 blockfrostQueryUtxo proj =
-  let withEnv f = projectToEnv proj >>= f
-   in GYQueryUTxO
-        { gyQueryUtxosAtTxOutRefs' = \refs -> withEnv (`blockfrostUtxosAtTxOutRefs` refs)
-        , gyQueryUtxosAtTxOutRefsWithDatums' = Nothing
-        , gyQueryUtxoAtTxOutRef' = \ref -> withEnv (`blockfrostUtxosAtTxOutRef` ref)
-        , gyQueryUtxoRefsAtAddress' = gyQueryUtxoRefsAtAddressDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
-        , gyQueryUtxosAtAddresses' = gyQueryUtxoAtAddressesDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
-        , gyQueryUtxosAtAddress' = \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
-        , gyQueryUtxosAtAddressWithDatums' = Nothing
-        , gyQueryUtxosAtAddressesWithDatums' = Nothing
-        , gyQueryUtxosAtPaymentCredential' = \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
-        , gyQueryUtxosAtPaymentCredWithDatums' = Nothing
-        , gyQueryUtxosAtPaymentCredentials' = gyQueryUtxoAtPaymentCredentialsDefault $ \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
-        , gyQueryUtxosAtPaymentCredsWithDatums' = Nothing
-        }
+  GYQueryUTxO
+    { gyQueryUtxosAtTxOutRefs' = \refs -> withEnv (`blockfrostUtxosAtTxOutRefs` refs)
+    , gyQueryUtxosAtTxOutRefsWithDatums' = Nothing
+    , gyQueryUtxoAtTxOutRef' = \ref -> withEnv (`blockfrostUtxosAtTxOutRef` ref)
+    , gyQueryUtxoRefsAtAddress' = gyQueryUtxoRefsAtAddressDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+    , gyQueryUtxosAtAddresses' = gyQueryUtxoAtAddressesDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+    , gyQueryUtxosAtAddress' = \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+    , gyQueryUtxosAtAddressWithDatums' = Nothing
+    , gyQueryUtxosAtAddressesWithDatums' = Nothing
+    , gyQueryUtxosAtPaymentCredential' = \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
+    , gyQueryUtxosAtPaymentCredWithDatums' = Nothing
+    , gyQueryUtxosAtPaymentCredentials' = gyQueryUtxoAtPaymentCredentialsDefault $ \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
+    , gyQueryUtxosAtPaymentCredsWithDatums' = Nothing
+    }
+ where
+  withEnv :: (BlockfrostEnv -> IO a) -> IO a
+  withEnv f = projectToEnv proj >>= f
 
 blockfrostQueryUtxoEnv :: BlockfrostEnv -> GYQueryUTxO
 blockfrostQueryUtxoEnv env =

@@ -18,6 +18,7 @@ module GeniusYield.GYConfig (
   isNodeKupo,
   isMaestro,
   isBlockfrost,
+  isBlockfrostCustom,
 ) where
 
 import Control.Exception (SomeException, bracket, try)
@@ -60,15 +61,17 @@ instance Show (Confidential a) where
 {- |
 The supported providers. The options are:
 
-- Local node.socket and a maestro API key
-- Cardano db sync alongside cardano submit api
-- Maestro blockchain API, provided its API token.
+- Local node.socket alongside Kupo
+- Maestro blockchain API, provided its API token
+- Blockfrost API, provided its API key
+- Custom Blockfrost-compatible instance (e.g. Demeter, self-hosted Dolos, or Blockfrost RYO), provided its base URL and optional API key.
 
 In JSON format, this essentially corresponds to:
 
 = { socketPath: FilePath, kupoUrl: string }
 | { maestroToken: string, turboSubmit: boolean }
 | { blockfrostKey: string }
+| { blockfrostUrl: string, blockfrostKey?: string }
 
 The constructor tags don't need to appear in the JSON.
 -}
@@ -76,15 +79,26 @@ data GYCoreProviderInfo
   = GYNodeKupo {cpiSocketPath :: !FilePath, cpiKupoUrl :: !Text}
   | GYMaestro {cpiMaestroToken :: !(Confidential Text), cpiTurboSubmit :: !(Maybe Bool)}
   | GYBlockfrost {cpiBlockfrostKey :: !(Confidential Text)}
+  | GYBlockfrostCustom {cpiBlockfrostUrl :: !(Confidential Text), cpiBlockfrostCustomKey :: !(Maybe (Confidential Text))}
   deriving stock Show
 
-$( deriveFromJSON
-    defaultOptions
-      { fieldLabelModifier = \fldName -> case drop 3 fldName of x : xs -> toLower x : xs; [] -> []
-      , sumEncoding = UntaggedValue
-      }
-    ''GYCoreProviderInfo
- )
+instance FromJSON GYCoreProviderInfo where
+  parseJSON = withObject "GYCoreProviderInfo" $ \o -> do
+    mSocketPath <- o .:? "socketPath"
+    mMaestroToken <- o .:? "maestroToken"
+    mBlockfrostUrl <- o .:? "blockfrostUrl"
+    mBlockfrostKey <- o .:? "blockfrostKey"
+    case (mSocketPath, mMaestroToken, mBlockfrostUrl, mBlockfrostKey) of
+      (Just path, _, _, _) ->
+        GYNodeKupo path <$> o .: "kupoUrl"
+      (Nothing, Just token, _, _) ->
+        GYMaestro token <$> o .:? "turboSubmit"
+      (Nothing, Nothing, Just bfUrl, mKey) ->
+        pure $ GYBlockfrostCustom bfUrl mKey
+      (Nothing, Nothing, Nothing, Just bfKey) ->
+        pure $ GYBlockfrost bfKey
+      _ ->
+        fail "Invalid coreProvider: expected socketPath+kupoUrl, maestroToken, blockfrostUrl (+ optional blockfrostKey), or blockfrostKey"
 
 coreProviderIO :: FilePath -> IO GYCoreProviderInfo
 coreProviderIO = readJSON
@@ -99,7 +113,12 @@ isMaestro _ = False
 
 isBlockfrost :: GYCoreProviderInfo -> Bool
 isBlockfrost GYBlockfrost {} = True
+isBlockfrost GYBlockfrostCustom {} = True
 isBlockfrost _ = False
+
+isBlockfrostCustom :: GYCoreProviderInfo -> Bool
+isBlockfrostCustom GYBlockfrostCustom {} = True
+isBlockfrostCustom _ = False
 
 findMaestroTokenAndNetId :: [GYCoreConfig] -> IO (Text, GYNetworkId)
 findMaestroTokenAndNetId configs = do
@@ -133,10 +152,10 @@ data GYCoreConfig = GYCoreConfig
   deriving stock Show
 
 $( deriveFromJSON
-    defaultOptions
-      { fieldLabelModifier = \fldName -> case drop 3 fldName of x : xs -> toLower x : xs; [] -> []
-      }
-    ''GYCoreConfig
+     defaultOptions
+       { fieldLabelModifier = \fldName -> case drop 3 fldName of x : xs -> toLower x : xs; [] -> []
+       }
+     ''GYCoreConfig
  )
 
 coreConfigIO :: FilePath -> IO GYCoreConfig
@@ -199,27 +218,10 @@ withCfgProviders
             , const (pure mempty) -- Maestro does not support DReps state
             , MaestroApi.maestroStakePools maestroApiEnv
             )
-        GYBlockfrost (Confidential key) -> do
-          let proj = Blockfrost.networkIdToProject cfgNetworkId key
-          blockfrostSlotActions <- makeSlotActions slotCachingTime $ Blockfrost.blockfrostGetSlotOfCurrentBlock proj
-          blockfrostGetParams <-
-            makeGetParameters
-              (Blockfrost.blockfrostProtocolParams proj)
-              (Blockfrost.blockfrostSystemStart proj)
-              (Blockfrost.blockfrostEraHistory proj)
-              (Blockfrost.blockfrostGetSlotOfCurrentBlock proj)
-          pure
-            ( blockfrostGetParams
-            , blockfrostSlotActions
-            , Blockfrost.blockfrostQueryUtxo proj
-            , Blockfrost.blockfrostLookupDatum proj
-            , Blockfrost.blockfrostSubmitTx proj
-            , Blockfrost.blockfrostAwaitTxConfirmed proj
-            , Blockfrost.blockfrostStakeAddressInfo proj
-            , const (pure Nothing) -- "Blockfrost provider does not support DRep state"
-            , const (pure mempty) -- "Blockfrost provider does not support DReps state"
-            , Blockfrost.blockfrostStakePools proj
-            )
+        GYBlockfrost (Confidential key) ->
+          Blockfrost.newBlockfrostEnv cfgNetworkId key >>= resolveBlockfrostEnv
+        GYBlockfrostCustom (Confidential url) mKey ->
+          Blockfrost.newCustomBlockfrostEnv url (coerce <$> mKey) >>= resolveBlockfrostEnv
 
       bracket (mkLogEnv ns cfgLogging) closeScribes $ \logEnv -> do
         let gyLog' =
@@ -250,6 +252,27 @@ withCfgProviders
           Left (err :: SomeException) -> do
             logRun gyLog' GYError ((printf "ERROR: %s" $ show err) :: String)
             throwIO err
+   where
+    resolveBlockfrostEnv env = do
+      blockfrostSlotActions <- makeSlotActions slotCachingTime $ Blockfrost.blockfrostGetSlotOfCurrentBlockEnv env
+      blockfrostGetParams <-
+        makeGetParameters
+          (Blockfrost.blockfrostProtocolParamsEnv env)
+          (Blockfrost.blockfrostSystemStartEnv env)
+          (Blockfrost.blockfrostEraHistoryEnv env)
+          (Blockfrost.blockfrostGetSlotOfCurrentBlockEnv env)
+      pure
+        ( blockfrostGetParams
+        , blockfrostSlotActions
+        , Blockfrost.blockfrostQueryUtxoEnv env
+        , Blockfrost.blockfrostLookupDatumEnv env
+        , Blockfrost.blockfrostSubmitTxEnv env
+        , Blockfrost.blockfrostAwaitTxConfirmedEnv env
+        , Blockfrost.blockfrostStakeAddressInfoEnv env
+        , const (pure Nothing) -- "Blockfrost provider does not support DRep state"
+        , const (pure mempty) -- "Blockfrost provider does not support DReps state"
+        , Blockfrost.blockfrostStakePoolsEnv env
+        )
 
 logTiming :: GYProviders -> GYProviders
 logTiming providers@GYProviders {..} =

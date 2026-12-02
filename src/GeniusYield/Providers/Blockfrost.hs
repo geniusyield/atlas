@@ -1,20 +1,35 @@
 module GeniusYield.Providers.Blockfrost (
   Blockfrost.Project,
+  BlockfrostEnv (..),
   blockfrostProtocolParams,
+  blockfrostProtocolParamsEnv,
   blockfrostStakePools,
+  blockfrostStakePoolsEnv,
   blockfrostSystemStart,
+  blockfrostSystemStartEnv,
   blockfrostEraHistory,
+  blockfrostEraHistoryEnv,
   blockfrostQueryUtxo,
+  blockfrostQueryUtxoEnv,
   blockfrostLookupDatum,
+  blockfrostLookupDatumEnv,
   blockfrostGetSlotOfCurrentBlock,
+  blockfrostGetSlotOfCurrentBlockEnv,
   blockfrostSubmitTx,
+  blockfrostSubmitTxEnv,
   blockfrostAwaitTxConfirmed,
+  blockfrostAwaitTxConfirmedEnv,
   blockfrostStakeAddressInfo,
+  blockfrostStakeAddressInfoEnv,
   networkIdToProject,
+  newBlockfrostEnv,
+  newCustomBlockfrostEnv,
+  normalizeBlockfrostBaseUrl,
 ) where
 
 import Blockfrost.Client (unQuantity)
 import Blockfrost.Client qualified as Blockfrost
+import Blockfrost.Client.Types qualified as Blockfrost
 import Cardano.Api qualified as Api
 import Cardano.Api.Ledger qualified as Api.L
 import Cardano.Api.Ledger qualified as Ledger
@@ -29,9 +44,12 @@ import Cardano.Slotting.Slot qualified as CSlot
 import Cardano.Slotting.Time qualified as CTime
 import Control.Concurrent (threadDelay)
 import Control.Monad ((<=<))
-import Control.Monad.Except (throwError)
+import Control.Monad.Except (catchError, runExceptT, throwError)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Reader (runReaderT)
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Base16 qualified as BS16
+import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.Either.Combinators (maybeToRight)
 import Data.Foldable (fold)
@@ -46,10 +64,17 @@ import GeniusYield.Providers.Common
 import GeniusYield.Types
 import GeniusYield.Utils (serialiseToBech32WithPrefix)
 import Money qualified
+import Network.HTTP.Types.Header (hRetryAfter)
+import Network.HTTP.Types.Status (statusCode)
 import Ouroboros.Consensus.HardFork.History (EraParams (eraGenesisWin))
 import Ouroboros.Consensus.HardFork.History qualified as Ouroboros
 import PlutusTx.Builtins qualified as Plutus
+import Servant.Client qualified as Servant
+import Servant.Client.Core qualified as Servant
+import Servant.Client.Internal.HttpClient qualified as ServantInternal
+import System.IO (hPutStrLn, stderr)
 import Test.Cardano.Ledger.Core.Rational (unsafeBoundRational)
+import Text.Read (readMaybe)
 import Web.HttpApiData qualified as Web
 
 data BlockfrostProviderException
@@ -96,15 +121,101 @@ amountToValue (Blockfrost.AssetAmount sdiscr) = do
   -- Blockfrost uses no separator between CS and TkName.
   (csPart, tkNamePart) = Text.splitAt 56 csAndTkname
 
+{- | Blockfrost client environment pairing a reusable Servant 'Servant.ClientEnv'
+(with transient retry middleware) and the target 'Blockfrost.Project'.
+-}
+data BlockfrostEnv = BlockfrostEnv
+  { bfeClientEnv :: !Servant.ClientEnv
+  , bfeProject :: !Blockfrost.Project
+  }
+
+-- | Retry middleware for transient Blockfrost / Demeter responses (HTTP 408, 429, 5xx) and connection errors.
+retryMiddleware :: ServantInternal.ClientMiddleware
+retryMiddleware app req = go [1, 2, 4, 8, 16]
+ where
+  retryableStatuses :: [Int]
+  retryableStatuses = [408, 429, 500, 502, 503, 504, 520, 522, 524]
+
+  go [] = app req
+  go (delaySecs : rest) =
+    app req `catchError` \err ->
+      case transientDelaySecs err delaySecs of
+        Nothing -> throwError err
+        Just waitSecs -> do
+          liftIO $ do
+            hPutStrLn stderr $
+              "Blockfrost request failed transiently; retrying in " <> show waitSecs <> "s"
+            threadDelay (waitSecs * 1_000_000)
+          go rest
+
+  transientDelaySecs :: Servant.ClientError -> Int -> Maybe Int
+  transientDelaySecs (Servant.ConnectionError _) d = Just d
+  transientDelaySecs (Servant.FailureResponse _ res) d
+    | statusCode (Servant.responseStatusCode res) `elem` retryableStatuses =
+        let mRetryAfter = do
+              raw <- lookup hRetryAfter (toList (Servant.responseHeaders res))
+              secs <- readMaybe (BS8.unpack raw)
+              guard (secs > 0)
+              pure (min 60 secs)
+         in Just (maybe d (max d) mRetryAfter)
+  transientDelaySecs _ _ = Nothing
+
+withRetryMiddleware :: Servant.ClientEnv -> Servant.ClientEnv
+withRetryMiddleware cenv = cenv {ServantInternal.middleware = retryMiddleware}
+
+{- | Normalize a custom Blockfrost base URL by trimming whitespace, trailing
+slashes, and an optional trailing @/api/v0@ segment (since
+@blockfrost-client@ appends @/api/v0@ automatically).
+-}
+normalizeBlockfrostBaseUrl :: Text -> String
+normalizeBlockfrostBaseUrl rawUrl =
+  let trimmed = Text.dropWhileEnd (== '/') (Text.strip rawUrl)
+      stripped = fromMaybe trimmed (Text.stripSuffix "/api/v0" trimmed)
+   in Text.unpack (Text.dropWhileEnd (== '/') stripped)
+
+-- | Constructs a reusable 'BlockfrostEnv' for official Blockfrost endpoints.
+newBlockfrostEnv :: GYNetworkId -> Text -> IO BlockfrostEnv
+newBlockfrostEnv nid pid = projectToEnv (networkIdToProject nid pid)
+
+{- | Constructs a reusable 'BlockfrostEnv' targeting a custom Blockfrost-compatible
+base URL (such as Demeter, self-hosted Dolos with @route_prefix = "/api/v0"@,
+or Blockfrost RYO).
+-}
+newCustomBlockfrostEnv :: Text -> Maybe Text -> IO BlockfrostEnv
+newCustomBlockfrostEnv rawUrl mPid = do
+  let baseUrlStr = normalizeBlockfrostBaseUrl rawUrl
+  parsedUrl <- Servant.parseBaseUrl baseUrlStr
+  mgr <- newManager parsedUrl
+  let cenv = withRetryMiddleware (Servant.mkClientEnv mgr parsedUrl)
+      proj =
+        Blockfrost.Project
+          { projectEnv = Blockfrost.Mainnet
+          , projectId = fromMaybe "" mPid
+          }
+  pure (BlockfrostEnv cenv proj)
+
+projectToEnv :: Blockfrost.Project -> IO BlockfrostEnv
+projectToEnv proj = do
+  cenv <- withRetryMiddleware <$> Blockfrost.newEnvByProject proj
+  pure (BlockfrostEnv cenv proj)
+
+runBlockfrostEnv :: BlockfrostEnv -> Blockfrost.BlockfrostClient a -> IO (Either Blockfrost.BlockfrostError a)
+runBlockfrostEnv (BlockfrostEnv cenv proj) act =
+  runReaderT (runExceptT (Blockfrost.unBlockfrostClientT act)) (cenv, proj)
+
 -------------------------------------------------------------------------------
 -- Submit
 -------------------------------------------------------------------------------
 
 blockfrostSubmitTx :: Blockfrost.Project -> GYSubmitTx
-blockfrostSubmitTx proj tx = do
+blockfrostSubmitTx proj tx =
+  projectToEnv proj >>= \env -> blockfrostSubmitTxEnv env tx
+
+blockfrostSubmitTxEnv :: BlockfrostEnv -> GYSubmitTx
+blockfrostSubmitTxEnv env tx = do
   txId <-
     handleBlockfrostSubmitError
-      <=< Blockfrost.runBlockfrost proj
+      <=< runBlockfrostEnv env
         . Blockfrost.submitTx
         . Blockfrost.CBORString
         . LBS.fromStrict
@@ -126,12 +237,17 @@ blockfrostSubmitTx proj tx = do
 
 -- | Awaits for the confirmation of a given 'GYTxId'
 blockfrostAwaitTxConfirmed :: Blockfrost.Project -> GYAwaitTx
-blockfrostAwaitTxConfirmed proj p@GYAwaitTxParameters {..} txId = blpAwaitTx 0
+blockfrostAwaitTxConfirmed proj p txId =
+  projectToEnv proj >>= \env -> blockfrostAwaitTxConfirmedEnv env p txId
+
+-- | Awaits for the confirmation of a given 'GYTxId' using a reusable 'BlockfrostEnv'.
+blockfrostAwaitTxConfirmedEnv :: BlockfrostEnv -> GYAwaitTx
+blockfrostAwaitTxConfirmedEnv env p@GYAwaitTxParameters {..} txId = blpAwaitTx 0
  where
   blpAwaitTx :: Int -> IO ()
   blpAwaitTx attempt | maxAttempts <= attempt = throwIO $ GYAwaitTxException p
   blpAwaitTx attempt = do
-    eTxInfo <- blockfrostQueryTx proj txId
+    eTxInfo <- blockfrostQueryTx env txId
     case eTxInfo of
       Left Blockfrost.BlockfrostNotFound ->
         threadDelay checkInterval
@@ -144,7 +260,7 @@ blockfrostAwaitTxConfirmed proj p@GYAwaitTxParameters {..} txId = blpAwaitTx 0
   blpAwaitBlock :: Int -> Blockfrost.BlockHash -> IO ()
   blpAwaitBlock attempt _ | maxAttempts <= attempt = throwIO $ GYAwaitTxException p
   blpAwaitBlock attempt blockHash = do
-    eBlockInfo <- blockfrostQueryBlock proj blockHash
+    eBlockInfo <- blockfrostQueryBlock env blockHash
     case eBlockInfo of
       Left Blockfrost.BlockfrostNotFound ->
         threadDelay checkInterval
@@ -160,20 +276,20 @@ blockfrostAwaitTxConfirmed proj p@GYAwaitTxParameters {..} txId = blpAwaitTx 0
           threadDelay checkInterval >> blpAwaitBlock (attempt + 1) blockHash
 
 blockfrostQueryBlock ::
-  Blockfrost.Project ->
+  BlockfrostEnv ->
   Blockfrost.BlockHash ->
   IO (Either Blockfrost.BlockfrostError Blockfrost.Block)
-blockfrostQueryBlock proj =
-  Blockfrost.runBlockfrost proj
+blockfrostQueryBlock env =
+  runBlockfrostEnv env
     . Blockfrost.getBlock
     . Right
 
 blockfrostQueryTx ::
-  Blockfrost.Project ->
+  BlockfrostEnv ->
   GYTxId ->
   IO (Either Blockfrost.BlockfrostError Blockfrost.Transaction)
-blockfrostQueryTx proj =
-  Blockfrost.runBlockfrost proj
+blockfrostQueryTx env =
+  runBlockfrostEnv env
     . Blockfrost.getTx
     . Blockfrost.TxHash
     . Api.serialiseToRawBytesHexText
@@ -184,9 +300,13 @@ blockfrostQueryTx proj =
 -------------------------------------------------------------------------------
 
 blockfrostGetSlotOfCurrentBlock :: Blockfrost.Project -> IO GYSlot
-blockfrostGetSlotOfCurrentBlock proj = do
+blockfrostGetSlotOfCurrentBlock proj =
+  projectToEnv proj >>= blockfrostGetSlotOfCurrentBlockEnv
+
+blockfrostGetSlotOfCurrentBlockEnv :: BlockfrostEnv -> IO GYSlot
+blockfrostGetSlotOfCurrentBlockEnv env = do
   Blockfrost.Block {_blockSlot = slotMaybe, _blockHash = hash} <-
-    Blockfrost.runBlockfrost proj Blockfrost.getLatestBlock >>= handleBlockfrostError "Slot"
+    runBlockfrostEnv env Blockfrost.getLatestBlock >>= handleBlockfrostError "Slot"
   case slotMaybe of
     Nothing -> throwIO $ BlpvNoSlotInfo hash
     Just x -> pure . slotFromApi . Api.SlotNo . fromInteger $ Blockfrost.unSlot x
@@ -197,18 +317,36 @@ blockfrostGetSlotOfCurrentBlock proj = do
 
 blockfrostQueryUtxo :: Blockfrost.Project -> GYQueryUTxO
 blockfrostQueryUtxo proj =
+  let withEnv f = projectToEnv proj >>= f
+   in GYQueryUTxO
+        { gyQueryUtxosAtTxOutRefs' = \refs -> withEnv (`blockfrostUtxosAtTxOutRefs` refs)
+        , gyQueryUtxosAtTxOutRefsWithDatums' = Nothing
+        , gyQueryUtxoAtTxOutRef' = \ref -> withEnv (`blockfrostUtxosAtTxOutRef` ref)
+        , gyQueryUtxoRefsAtAddress' = gyQueryUtxoRefsAtAddressDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+        , gyQueryUtxosAtAddresses' = gyQueryUtxoAtAddressesDefault $ \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+        , gyQueryUtxosAtAddress' = \addr mac -> withEnv (\env -> blockfrostUtxosAtAddress env addr mac)
+        , gyQueryUtxosAtAddressWithDatums' = Nothing
+        , gyQueryUtxosAtAddressesWithDatums' = Nothing
+        , gyQueryUtxosAtPaymentCredential' = \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
+        , gyQueryUtxosAtPaymentCredWithDatums' = Nothing
+        , gyQueryUtxosAtPaymentCredentials' = gyQueryUtxoAtPaymentCredentialsDefault $ \cred mac -> withEnv (\env -> blockfrostUtxosAtPaymentCredential env cred mac)
+        , gyQueryUtxosAtPaymentCredsWithDatums' = Nothing
+        }
+
+blockfrostQueryUtxoEnv :: BlockfrostEnv -> GYQueryUTxO
+blockfrostQueryUtxoEnv env =
   GYQueryUTxO
-    { gyQueryUtxosAtTxOutRefs' = blockfrostUtxosAtTxOutRefs proj
+    { gyQueryUtxosAtTxOutRefs' = blockfrostUtxosAtTxOutRefs env
     , gyQueryUtxosAtTxOutRefsWithDatums' = Nothing -- Will use the default implementation.
-    , gyQueryUtxoAtTxOutRef' = blockfrostUtxosAtTxOutRef proj
-    , gyQueryUtxoRefsAtAddress' = gyQueryUtxoRefsAtAddressDefault $ blockfrostUtxosAtAddress proj
-    , gyQueryUtxosAtAddresses' = gyQueryUtxoAtAddressesDefault $ blockfrostUtxosAtAddress proj
-    , gyQueryUtxosAtAddress' = blockfrostUtxosAtAddress proj
+    , gyQueryUtxoAtTxOutRef' = blockfrostUtxosAtTxOutRef env
+    , gyQueryUtxoRefsAtAddress' = gyQueryUtxoRefsAtAddressDefault $ blockfrostUtxosAtAddress env
+    , gyQueryUtxosAtAddresses' = gyQueryUtxoAtAddressesDefault $ blockfrostUtxosAtAddress env
+    , gyQueryUtxosAtAddress' = blockfrostUtxosAtAddress env
     , gyQueryUtxosAtAddressWithDatums' = Nothing
     , gyQueryUtxosAtAddressesWithDatums' = Nothing -- Will use the default implementation.
-    , gyQueryUtxosAtPaymentCredential' = blockfrostUtxosAtPaymentCredential proj
+    , gyQueryUtxosAtPaymentCredential' = blockfrostUtxosAtPaymentCredential env
     , gyQueryUtxosAtPaymentCredWithDatums' = Nothing -- Will use the default implementation.
-    , gyQueryUtxosAtPaymentCredentials' = gyQueryUtxoAtPaymentCredentialsDefault $ blockfrostUtxosAtPaymentCredential proj
+    , gyQueryUtxosAtPaymentCredentials' = gyQueryUtxoAtPaymentCredentialsDefault $ blockfrostUtxosAtPaymentCredential env
     , gyQueryUtxosAtPaymentCredsWithDatums' = Nothing -- Will use the default implementation.
     }
 
@@ -229,19 +367,19 @@ transformUtxo (Blockfrost.AddressUtxo {..}, ms) = do
       , utxoRefScript = ms
       }
 
-blockfrostUtxosAtAddress :: Blockfrost.Project -> GYAddress -> Maybe GYAssetClass -> IO GYUTxOs
-blockfrostUtxosAtAddress proj addr mAssetClass = do
+blockfrostUtxosAtAddress :: BlockfrostEnv -> GYAddress -> Maybe GYAssetClass -> IO GYUTxOs
+blockfrostUtxosAtAddress env addr mAssetClass = do
   let extractedAssetClass = extractAssetClass mAssetClass
   {- 'Blockfrost.getAddressUtxos' doesn't return all utxos at that address, only the first 100 or so.
   Have to handle paging manually for all. -}
   addrUtxos <- handler
-    <=< Blockfrost.runBlockfrost proj
+    <=< runBlockfrostEnv env
       . Blockfrost.allPages
     $ \paged ->
       case extractedAssetClass of
         Nothing -> Blockfrost.getAddressUtxos' (gyAddressToBlockfrost addr) paged Blockfrost.Ascending
         Just (ac, tn) -> Blockfrost.getAddressUtxosAsset' (gyAddressToBlockfrost addr) (Blockfrost.mkAssetId $ ac <> tn) paged Blockfrost.Ascending
-  addrUtxos' <- mapM (\x -> lookupScriptHashIO proj (Blockfrost._addressUtxoReferenceScriptHash x) >>= \mrs -> return (x, mrs)) addrUtxos
+  addrUtxos' <- mapM (\x -> lookupScriptHashIO env (Blockfrost._addressUtxoReferenceScriptHash x) >>= \mrs -> return (x, mrs)) addrUtxos
   case traverse transformUtxo addrUtxos' of
     Left err -> throwIO $ BlpvDeserializeFailure locationIdent err
     Right x -> pure $ utxosFromList x
@@ -251,19 +389,19 @@ blockfrostUtxosAtAddress proj addr mAssetClass = do
   handler (Left Blockfrost.BlockfrostNotFound) = pure []
   handler other = handleBlockfrostError locationIdent other
 
-blockfrostUtxosAtPaymentCredential :: Blockfrost.Project -> GYPaymentCredential -> Maybe GYAssetClass -> IO GYUTxOs
-blockfrostUtxosAtPaymentCredential proj cred mAssetClass = do
+blockfrostUtxosAtPaymentCredential :: BlockfrostEnv -> GYPaymentCredential -> Maybe GYAssetClass -> IO GYUTxOs
+blockfrostUtxosAtPaymentCredential env cred mAssetClass = do
   let extractedAssetClass = extractAssetClass mAssetClass
   {- 'Blockfrost.getAddressUtxos' doesn't return all utxos at that address, only the first 100 or so.
   Have to handle paging manually for all. -}
   credUtxos <- handler
-    <=< Blockfrost.runBlockfrost proj
+    <=< runBlockfrostEnv env
       . Blockfrost.allPages
     $ \paged ->
       case extractedAssetClass of
         Nothing -> Blockfrost.getAddressUtxos' (gyPaymentCredentialToBlockfrost cred) paged Blockfrost.Ascending
         Just (ac, tn) -> Blockfrost.getAddressUtxosAsset' (gyPaymentCredentialToBlockfrost cred) (Blockfrost.mkAssetId $ ac <> tn) paged Blockfrost.Ascending
-  credUtxos' <- mapM (\x -> lookupScriptHashIO proj (Blockfrost._addressUtxoReferenceScriptHash x) >>= \mrs -> return (x, mrs)) credUtxos
+  credUtxos' <- mapM (\x -> lookupScriptHashIO env (Blockfrost._addressUtxoReferenceScriptHash x) >>= \mrs -> return (x, mrs)) credUtxos
   case traverse transformUtxo credUtxos' of
     Left err -> throwIO $ BlpvDeserializeFailure locationIdent err
     Right x -> pure $ utxosFromList x
@@ -273,13 +411,13 @@ blockfrostUtxosAtPaymentCredential proj cred mAssetClass = do
   handler (Left Blockfrost.BlockfrostNotFound) = pure []
   handler other = handleBlockfrostError locationIdent other
 
-blockfrostUtxosAtTxOutRef :: Blockfrost.Project -> GYTxOutRef -> IO (Maybe GYUTxO)
-blockfrostUtxosAtTxOutRef proj ref = do
+blockfrostUtxosAtTxOutRef :: BlockfrostEnv -> GYTxOutRef -> IO (Maybe GYUTxO)
+blockfrostUtxosAtTxOutRef env ref = do
   let (Api.serialiseToRawBytesHexText -> txId, utxoIdx) = first txIdToApi $ txOutRefToTuple ref
   -- Get all UTxO outputs created by the tx id within the given tx out ref.
   txOutMaybe <-
     handler
-      <=< Blockfrost.runBlockfrost proj . Blockfrost.getTxUtxos
+      <=< runBlockfrostEnv env . Blockfrost.getTxUtxos
       $ Blockfrost.TxHash txId
   -- Get the specific UTxO for the given index.
   let res =
@@ -306,7 +444,7 @@ blockfrostUtxosAtTxOutRef proj ref = do
           (throwIO . BlpvDeserializeFailure locationIdent)
           return
           $ outDatumFromBlockfrost _utxoOutputDataHash _utxoOutputInlineDatum
-      ms <- lookupScriptHashIO proj _utxoOutputReferenceScriptHash
+      ms <- lookupScriptHashIO env _utxoOutputReferenceScriptHash
       pure $
         Just
           GYUTxO
@@ -322,8 +460,8 @@ blockfrostUtxosAtTxOutRef proj ref = do
   handler other = handleBlockfrostError locationIdent $ Just <$> other
   locationIdent = "TxUtxos(single)"
 
-blockfrostUtxosAtTxOutRefs :: Blockfrost.Project -> [GYTxOutRef] -> IO GYUTxOs
-blockfrostUtxosAtTxOutRefs proj refs = do
+blockfrostUtxosAtTxOutRefs :: BlockfrostEnv -> [GYTxOutRef] -> IO GYUTxOs
+blockfrostUtxosAtTxOutRefs env refs = do
   {- This combines utxo refs with the same tx id, yielding a 'Map Api.TxId (Set Integer)'.
 
   That is, a map from transaction hash to a set of utxo indices within that transaction,
@@ -337,7 +475,7 @@ blockfrostUtxosAtTxOutRefs proj refs = do
   Once all the outputs are obtained, filter to only end up with the utxo indices the caller
   is interested in.
   -}
-  txUtxoMap <- handleBlockfrostError locationIndent <=< Blockfrost.runBlockfrost proj . flip Map.traverseWithKey refMap $
+  txUtxoMap <- handleBlockfrostError locationIndent <=< runBlockfrostEnv env . flip Map.traverseWithKey refMap $
     \txId idxs -> do
       res <-
         Blockfrost.tryError $
@@ -362,7 +500,7 @@ blockfrostUtxosAtTxOutRefs proj refs = do
     (Api.S.TxId, [Blockfrost.UtxoOutput]) ->
     IO (Map Api.S.TxId [(Blockfrost.UtxoOutput, Maybe GYAnyScript)])
   f m (tid, os) = do
-    xs <- forM os $ \o -> lookupScriptHashIO proj (Blockfrost._utxoOutputReferenceScriptHash o) >>= \ms -> return (o, ms)
+    xs <- forM os $ \o -> lookupScriptHashIO env (Blockfrost._utxoOutputReferenceScriptHash o) >>= \ms -> return (o, ms)
     return $ Map.insert tid xs m
 
 -- | Helper to transform a 'Blockfrost.UtxoOutput' into a 'GYUTxO'.
@@ -385,9 +523,13 @@ transformUtxoOutput txId (Blockfrost.UtxoOutput {..}, ms) = do
 -------------------------------------------------------------------------------
 
 blockfrostProtocolParams :: Blockfrost.Project -> IO ApiProtocolParameters
-blockfrostProtocolParams proj = do
+blockfrostProtocolParams proj =
+  projectToEnv proj >>= blockfrostProtocolParamsEnv
+
+blockfrostProtocolParamsEnv :: BlockfrostEnv -> IO ApiProtocolParameters
+blockfrostProtocolParamsEnv env = do
   Blockfrost.ProtocolParams {..} <-
-    Blockfrost.runBlockfrost proj Blockfrost.getLatestEpochProtocolParams
+    runBlockfrostEnv env Blockfrost.getLatestEpochProtocolParams
       >>= handleBlockfrostError "ProtocolParams"
   pure $
     Ledger.PParams $
@@ -486,11 +628,15 @@ blockfrostProtocolParams proj = do
   fj = fromJust
 
 blockfrostStakePools :: Blockfrost.Project -> IO (Set Api.S.PoolId)
-blockfrostStakePools proj = do
+blockfrostStakePools proj =
+  projectToEnv proj >>= blockfrostStakePoolsEnv
+
+blockfrostStakePoolsEnv :: BlockfrostEnv -> IO (Set Api.S.PoolId)
+blockfrostStakePoolsEnv env = do
   {- 'Blockfrost.listPools' doesn't actually return all pools, only the first 100 or so.
   Have to handle paging manually for all. -}
   stkPools <- handleBlockfrostError locationIdent
-    <=< Blockfrost.runBlockfrost proj
+    <=< runBlockfrostEnv env
       . Blockfrost.allPages
     $ \paged -> Blockfrost.listPools' paged Blockfrost.Ascending
   -- The pool ids returned by blockfrost are in bech32.
@@ -506,13 +652,21 @@ blockfrostStakePools proj = do
   locationIdent = "ListPools"
 
 blockfrostSystemStart :: Blockfrost.Project -> IO CTime.SystemStart
-blockfrostSystemStart proj = do
-  genesisParams <- Blockfrost.runBlockfrost proj Blockfrost.getLedgerGenesis >>= handleBlockfrostError "LedgerGenesis"
+blockfrostSystemStart proj =
+  projectToEnv proj >>= blockfrostSystemStartEnv
+
+blockfrostSystemStartEnv :: BlockfrostEnv -> IO CTime.SystemStart
+blockfrostSystemStartEnv env = do
+  genesisParams <- runBlockfrostEnv env Blockfrost.getLedgerGenesis >>= handleBlockfrostError "LedgerGenesis"
   pure . CTime.SystemStart . Time.posixSecondsToUTCTime $ Blockfrost._genesisSystemStart genesisParams
 
 blockfrostEraHistory :: Blockfrost.Project -> IO Api.EraHistory
-blockfrostEraHistory proj = do
-  eraSumms <- Blockfrost.runBlockfrost proj Blockfrost.getNetworkEras >>= handleBlockfrostError "EraHistory"
+blockfrostEraHistory proj =
+  projectToEnv proj >>= blockfrostEraHistoryEnv
+
+blockfrostEraHistoryEnv :: BlockfrostEnv -> IO Api.EraHistory
+blockfrostEraHistoryEnv env = do
+  eraSumms <- runBlockfrostEnv env Blockfrost.getNetworkEras >>= handleBlockfrostError "EraHistory"
   maybe (throwIO $ BlpvIncorrectEraHistoryLength eraSumms) pure $ parseEraHist mkEra eraSumms
  where
   mkBound Blockfrost.NetworkEraBound {_boundEpoch, _boundSlot, _boundTime} =
@@ -540,10 +694,14 @@ blockfrostEraHistory proj = do
 -------------------------------------------------------------------------------
 
 blockfrostLookupDatum :: Blockfrost.Project -> GYLookupDatum
-blockfrostLookupDatum p dh = do
+blockfrostLookupDatum p dh =
+  projectToEnv p >>= \env -> blockfrostLookupDatumEnv env dh
+
+blockfrostLookupDatumEnv :: BlockfrostEnv -> GYLookupDatum
+blockfrostLookupDatumEnv env dh = do
   datumMaybe <-
     handler
-      <=< Blockfrost.runBlockfrost p
+      <=< runBlockfrostEnv env
         . Blockfrost.getScriptDatum
         . Blockfrost.DatumHash
         . Text.pack
@@ -566,8 +724,12 @@ blockfrostLookupDatum p dh = do
 -------------------------------------------------------------------------------
 
 blockfrostStakeAddressInfo :: Blockfrost.Project -> GYStakeAddress -> IO (Maybe GYStakeAddressInfo)
-blockfrostStakeAddressInfo p saddr = do
-  Blockfrost.runBlockfrost p (Blockfrost.getAccount (Blockfrost.mkAddress $ stakeAddressToText saddr)) >>= handler
+blockfrostStakeAddressInfo p saddr =
+  projectToEnv p >>= \env -> blockfrostStakeAddressInfoEnv env saddr
+
+blockfrostStakeAddressInfoEnv :: BlockfrostEnv -> GYStakeAddress -> IO (Maybe GYStakeAddressInfo)
+blockfrostStakeAddressInfoEnv env saddr = do
+  runBlockfrostEnv env (Blockfrost.getAccount (Blockfrost.mkAddress $ stakeAddressToText saddr)) >>= handler
  where
   -- This particular error is fine.
   handler (Left Blockfrost.BlockfrostNotFound) = pure Nothing
@@ -650,10 +812,10 @@ lookupScriptHash h = do
           Blockfrost.PlutusV2 -> GYPlutusScript <$> scriptFromCBOR @'PlutusV2 cbor
           Blockfrost.PlutusV3 -> GYPlutusScript <$> scriptFromCBOR @'PlutusV3 cbor
 
-lookupScriptHashIO :: Blockfrost.Project -> Maybe Blockfrost.ScriptHash -> IO (Maybe GYAnyScript)
+lookupScriptHashIO :: BlockfrostEnv -> Maybe Blockfrost.ScriptHash -> IO (Maybe GYAnyScript)
 lookupScriptHashIO _ Nothing = return Nothing
-lookupScriptHashIO p (Just h) = do
-  e <- Blockfrost.runBlockfrost p $ lookupScriptHash h
+lookupScriptHashIO env (Just h) = do
+  e <- runBlockfrostEnv env $ lookupScriptHash h
   handleBlockfrostError "lookupScriptHash" e
 
 {-

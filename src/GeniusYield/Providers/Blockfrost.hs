@@ -17,6 +17,8 @@ module GeniusYield.Providers.Blockfrost (
   blockfrostProposals,
   blockfrostMempoolTxs,
   networkIdToProject,
+  customUrlToProject,
+  normalizeBlockfrostBaseUrl,
   BlockfrostProviderException (..),
 ) where
 
@@ -651,6 +653,35 @@ networkIdToProject nid pid =
   Blockfrost.Project
     { projectEnv = networkIdToBlockfrost nid
     , projectId = pid
+    }
+
+{- | Normalize a custom Blockfrost base URL by trimming whitespace, trailing
+slashes, and an optional trailing @/api/v0@ segment (since @blockfrost-client@
+appends @/api/v0@ automatically).
+-}
+normalizeBlockfrostBaseUrl :: Text -> String
+normalizeBlockfrostBaseUrl rawUrl =
+  let trimmed = Text.dropWhileEnd (== '/') (Text.strip rawUrl)
+      stripped = fromMaybe trimmed (Text.stripSuffix "/api/v0" trimmed)
+   in Text.unpack (Text.dropWhileEnd (== '/') stripped)
+
+{- | Constructs a Blockfrost 'Blockfrost.Project' targeting a custom
+Blockfrost-compatible base URL (such as Demeter, self-hosted Dolos with
+@route_prefix = "/api/v0"@, or a self-hosted Blockfrost RYO instance).
+
+Any trailing slash or trailing @/api/v0@ segment is stripped automatically
+because @blockfrost-client@ appends @/api/v0@ to every request path.
+-}
+customUrlToProject ::
+  -- | Custom Blockfrost-compatible base URL (e.g. @"https://cardano-mainnet.blockfrost-m1.dmtr.host"@).
+  Text ->
+  -- | Optional API key sent in the @project_id@ header (omit when using an authenticated host URL or an unauthenticated local endpoint).
+  Maybe Text ->
+  Blockfrost.Project
+customUrlToProject url mPid =
+  Blockfrost.Project
+    { projectEnv = Blockfrost.CustomURL (normalizeBlockfrostBaseUrl url)
+    , projectId = fromMaybe "" mPid
     }
 
 networkIdToBlockfrost :: GYNetworkId -> Blockfrost.Env

@@ -194,4 +194,5 @@ supportedProviders = filter isProviderSupported
 isProviderSupported :: GYCoreConfig -> Bool
 isProviderSupported (cfgCoreProvider -> cp) = case cp of
   GYCoreLayer1ProviderInfo GYBlockfrost {} -> False
+  GYCoreLayer1ProviderInfo GYBlockfrostCustom {} -> False
   _anyOther -> True

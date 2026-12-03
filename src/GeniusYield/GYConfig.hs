@@ -19,6 +19,7 @@ module GeniusYield.GYConfig (
   isNodeKupo,
   isOgmiosKupo,
   isBlockfrost,
+  isBlockfrostCustom,
 ) where
 
 import Control.Exception (SomeException, bracket, try)
@@ -95,15 +96,32 @@ data GYLayer1ProviderInfo
   = GYNodeKupo {cpiSocketPath :: !FilePath, cpiKupoUrl :: !Text, cpiMempoolCache :: !(Maybe MempoolCacheSettings), cpiLocalTxSubmissionCache :: !(Maybe LocalTxSubmissionCacheSettings)}
   | GYOgmiosKupo {cpiOgmiosUrl :: !Text, cpiKupoUrl :: !Text, cpiMempoolCache :: !(Maybe MempoolCacheSettings), cpiLocalTxSubmissionCache :: !(Maybe LocalTxSubmissionCacheSettings)}
   | GYBlockfrost {cpiBlockfrostKey :: !(Confidential Text)}
+  | GYBlockfrostCustom {cpiBlockfrostUrl :: !(Confidential Text), cpiBlockfrostCustomKey :: !(Maybe (Confidential Text))}
   deriving stock Show
 
-$( deriveFromJSON
-     defaultOptions
-       { fieldLabelModifier = \fldName -> case drop 3 fldName of x : xs -> toLower x : xs; [] -> []
-       , sumEncoding = UntaggedValue
-       }
-     ''GYLayer1ProviderInfo
- )
+instance FromJSON GYLayer1ProviderInfo where
+  parseJSON = withObject "GYLayer1ProviderInfo" $ \o -> do
+    mSocketPath <- o .:? "socketPath"
+    mOgmiosUrl <- o .:? "ogmiosUrl"
+    mBlockfrostUrl <- o .:? "blockfrostUrl"
+    mBlockfrostKey <- o .:? "blockfrostKey"
+    case (mSocketPath, mOgmiosUrl, mBlockfrostUrl, mBlockfrostKey) of
+      (Just path, _, _, _) ->
+        GYNodeKupo path
+          <$> o .: "kupoUrl"
+          <*> o .:? "mempoolCache"
+          <*> o .:? "localTxSubmissionCache"
+      (Nothing, Just ogmiosUrl, _, _) ->
+        GYOgmiosKupo ogmiosUrl
+          <$> o .: "kupoUrl"
+          <*> o .:? "mempoolCache"
+          <*> o .:? "localTxSubmissionCache"
+      (Nothing, Nothing, Just bfUrl, mKey) ->
+        pure $ GYBlockfrostCustom bfUrl mKey
+      (Nothing, Nothing, Nothing, Just bfKey) ->
+        pure $ GYBlockfrost bfKey
+      _ ->
+        fail "Invalid coreProvider: expected socketPath+kupoUrl, ogmiosUrl+kupoUrl, blockfrostUrl (+ optional blockfrostKey), or blockfrostKey"
 
 data GYLayer2ProviderInfo
   = GYHydraNodeKupo {l2piHydraHeadNodeUrl :: !Text, l2piHydraKupoUrl :: !Text, l2piLayer1ProviderInfo :: !GYLayer1ProviderInfo}
@@ -117,20 +135,29 @@ $( deriveFromJSON
      ''GYLayer2ProviderInfo
  )
 
--- TODO: Update this haddock? Or just share link to atlas docs.
-
 {- |
 The supported providers. The options are:
 
 - Local node.socket along with Kupo
 - Ogmios node instance along with Kupo
-- Blockfrost API, provided its API key.
+- Blockfrost API, provided its API key
+- Custom Blockfrost-compatible instance (e.g. Demeter, self-hosted Dolos, or Blockfrost RYO), provided its base URL and optional API key.
 
 In JSON format, this essentially corresponds to:
 
 = { socketPath: FilePath, kupoUrl: string, mempoolCache: { cacheInterval: number }, localTxSubmissionCache: { cacheInterval: number } }
 | { ogmiosUrl: string, kupoUrl: string, mempoolCache: { cacheInterval: number }, localTxSubmissionCache: { cacheInterval: number } }
 | { blockfrostKey: string }
+| { blockfrostUrl: string, blockfrostKey?: string }
+
+For example, using Demeter's Blockfrost-compatible mainnet endpoint:
+
+> { "blockfrostUrl": "https://cardano-mainnet.blockfrost-m1.dmtr.host", "blockfrostKey": "<Your-API-Key>" }
+
+Or using an authenticated host URL or unauthenticated local Dolos/Blockfrost RYO endpoint:
+
+> { "blockfrostUrl": "https://<Your-API-Key>.cardano-mainnet.blockfrost-m1.dmtr.host" }
+> { "blockfrostUrl": "http://localhost:3000" }
 
 The constructor tags don't need to appear in the JSON.
 -}
@@ -155,7 +182,12 @@ isOgmiosKupo _ = False
 
 isBlockfrost :: GYCoreProviderInfo -> Bool
 isBlockfrost (GYCoreLayer1ProviderInfo GYBlockfrost {}) = True
+isBlockfrost (GYCoreLayer1ProviderInfo GYBlockfrostCustom {}) = True
 isBlockfrost _ = False
+
+isBlockfrostCustom :: GYCoreProviderInfo -> Bool
+isBlockfrostCustom (GYCoreLayer1ProviderInfo GYBlockfrostCustom {}) = True
+isBlockfrostCustom _ = False
 
 {- |
 The config to initialize the GY framework with.
@@ -328,31 +360,35 @@ withCfgProviders
             , OgmiosApi.ogmiosProposals oEnv
             , OgmiosApi.ogmiosMempoolTxsWs oEnv
             )
-        (GYBlockfrost (Confidential key)) -> do
-          let proj = Blockfrost.networkIdToProject cfgNetworkId key
-          blockfrostSlotActions <- makeSlotActions slotCachingTime $ Blockfrost.blockfrostGetSlotOfCurrentBlock proj
-          blockfrostGetParams <-
-            makeGetParameters
-              (Blockfrost.blockfrostProtocolParams proj)
-              (Blockfrost.blockfrostSystemStart proj)
-              (Blockfrost.blockfrostEraHistory proj)
-              (Blockfrost.blockfrostGetSlotOfCurrentBlock proj)
-          pure
-            ( blockfrostGetParams
-            , blockfrostSlotActions
-            , Blockfrost.blockfrostQueryUtxo proj
-            , Blockfrost.blockfrostLookupDatum proj
-            , Blockfrost.blockfrostSubmitTx proj
-            , Blockfrost.blockfrostAwaitTxConfirmed proj
-            , Blockfrost.blockfrostStakeAddressInfo proj
-            , Blockfrost.blockfrostGovState proj
-            , Blockfrost.blockfrostDRepState proj
-            , Blockfrost.blockfrostDRepsState proj
-            , Blockfrost.blockfrostStakePools proj
-            , Blockfrost.blockfrostConstitution proj
-            , Blockfrost.blockfrostProposals proj
-            , Blockfrost.blockfrostMempoolTxs proj
-            )
+        (GYBlockfrost (Confidential key)) ->
+          resolveBlockfrostProject $ Blockfrost.networkIdToProject cfgNetworkId key
+        (GYBlockfrostCustom (Confidential url) mKey) ->
+          resolveBlockfrostProject $ Blockfrost.customUrlToProject url (coerce <$> mKey)
+
+    resolveBlockfrostProject proj = do
+      blockfrostSlotActions <- makeSlotActions slotCachingTime $ Blockfrost.blockfrostGetSlotOfCurrentBlock proj
+      blockfrostGetParams <-
+        makeGetParameters
+          (Blockfrost.blockfrostProtocolParams proj)
+          (Blockfrost.blockfrostSystemStart proj)
+          (Blockfrost.blockfrostEraHistory proj)
+          (Blockfrost.blockfrostGetSlotOfCurrentBlock proj)
+      pure
+        ( blockfrostGetParams
+        , blockfrostSlotActions
+        , Blockfrost.blockfrostQueryUtxo proj
+        , Blockfrost.blockfrostLookupDatum proj
+        , Blockfrost.blockfrostSubmitTx proj
+        , Blockfrost.blockfrostAwaitTxConfirmed proj
+        , Blockfrost.blockfrostStakeAddressInfo proj
+        , Blockfrost.blockfrostGovState proj
+        , Blockfrost.blockfrostDRepState proj
+        , Blockfrost.blockfrostDRepsState proj
+        , Blockfrost.blockfrostStakePools proj
+        , Blockfrost.blockfrostConstitution proj
+        , Blockfrost.blockfrostProposals proj
+        , Blockfrost.blockfrostMempoolTxs proj
+        )
 
 logTiming :: GYProviders -> GYProviders
 logTiming providers@GYProviders {..} =

@@ -1,5 +1,6 @@
 ## Next
 
+* Added support for custom Blockfrost-compatible endpoints (`GYBlockfrostCustom`, configured via `"blockfrostUrl"` and optional `"blockfrostKey"` in `coreProvider`, plus `customUrlToProject` / `normalizeBlockfrostBaseUrl` in `GeniusYield.Providers.Blockfrost`), enabling drop-in use of Demeter, self-hosted Dolos, or Blockfrost RYO instances.
 * `utxosAtAddresses` doesn't throw error when querying for empty addresses list against Maestro provider.
 
 ## 0.14.1
